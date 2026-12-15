@@ -1,0 +1,6 @@
+apk/
+work/
+captures/
+__pycache__/
+*.pyc
+*.jpg
