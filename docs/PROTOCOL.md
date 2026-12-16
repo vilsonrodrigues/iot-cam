@@ -1,15 +1,24 @@
-# BLC-IOT / A9 TXW817 protocol notes
+# TXW817 / A9 / X5 mini protocol notes
 
-These notes summarize the protocol behavior observed from BLC-IOT 1.5.0 (`com.flu.blciot`) and a PCAP capture of the Android app communicating with a camera (A9-TX, firmware `TXW817_D_V1.0.1.38`).
+These notes summarize the protocol behavior observed from BLC-IOT 1.5.0 (`com.flu.blciot`) and a PCAP capture of the Android app communicating with a camera (A9-TX, firmware `TXW817_D_V1.0.1.38`). Z-IoT Cam 1.13.0 (`com.flu.flutter_wifi_camera`) implements the same HTTP API paths and P2P/media protocol with different endpoints.
+
+## Provider endpoints
+
+| Provider | App | API | STUN | Signaling | WebSocket |
+| --- | --- | --- | --- | --- | --- |
+| `blc` | BLC-IOT | `http://ipc.blc-iot.com/api` | `stunaddr.blc-iot.com:13478` | `sigus.blc-iot.com:8882` | `ws://ws.blc-iot.com:7080/ws`, `:7090/ws` |
+| `ziot` | Z-IoT Cam | `http://ipc.gps555.net/api` | `stunaddr.gps555.net:13478` | `sig.gps555.net:8882` | `ws://ws.gps555.net:7080/ws`, `:7090/ws` |
+
+The Z-IoT APK also references `ipc.gps666.net` / `stun.gps555.net` as alternate hosts. Requests to `ipc.gps555.net` work without an `appid` header.
 
 ## Cloud API
 
-Base URL: `http://ipc.blc-iot.com/api`
+Base URL: `http://ipc.blc-iot.com/api` (BLC-IOT) or `http://ipc.gps555.net/api` (Z-IoT Cam)
 
 Common headers:
 
 ```http
-appid: blc
+appid: blc                     # BLC-IOT only; omitted by Z-IoT Cam
 language: pt
 user-agent: Dart/3.10 (dart:io)
 content-type: application/json
@@ -45,7 +54,7 @@ The `send-stun-addr` call appears to notify the camera of the new peer address; 
 
 ## Custom STUN
 
-Server: `stunaddr.blc-iot.com:13478` (UDP; also `stun.blc-iot.com:13478`).
+Server: `stunaddr.blc-iot.com:13478` for BLC-IOT; `stunaddr.gps555.net:13478` (or `stun.gps555.net:13478`) for Z-IoT Cam. UDP.
 
 Request (20 bytes):
 
@@ -137,10 +146,10 @@ The camera transmits only the quantization tables and scan data, so rebuilding t
 
 ### Audio (PT=0)
 
-Standard RTP PCMU (G.711 µ-law) at 8 kHz mono. Payload bytes are raw µ-law samples; 256 samples per packet (32 ms). `a9cam.py --audio` decodes them to linear PCM16 and plays through `aplay` or passes µ-law to `ffplay`.
+Standard RTP PCMU (G.711 µ-law) at 8 kHz mono. Payload bytes are raw µ-law samples; 256 samples per packet (32 ms). `iotcam.py --audio` decodes them to linear PCM16 and plays through `aplay` or passes µ-law to `ffplay`.
 
 ## Other observed details
 
 - The camera's cloud record (`GET /v1/ipc/{uid}`) includes fields such as `uid`, `deviceType` (`A9-TX`), `version` (`TXW817_D_V1.0.1.38`), `natType`, `wifiSsid`, `relay_ip` (`IP:554`), `server_ip`, `onlineState`, `mediaState`.
 - The camera app's local RTSP server (ZLMediaKit) listens on TCP 8554 on the phone; this client does not use ZLMediaKit and serves MJPEG directly over HTTP.
-- AP-mode provisioning in BLC-IOT uses a TCP connection to the camera gateway (`192.168.1.1:16532` in the app code) with its own binary packet format (header/sequence/length/XOR checksum); this was not needed once the camera was connected to the LAN, so it is not implemented here.
+- In setup/AP mode the camera broadcasts an SSID such as `ZIOTA_869570301224` on the Z-IoT Cam firmware; the 12 digits after `ZIOTA_` look like the camera UID. AP-mode provisioning uses a TCP connection to the camera gateway (`192.168.1.1:16532` in the app code) with its own binary packet format (header/sequence/length/XOR checksum); this is not needed once the camera is connected to the LAN, so it is not implemented here.

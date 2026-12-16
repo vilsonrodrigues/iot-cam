@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """
-a9cam.py - Linux client for A9 / BLC-IOT cameras (TXW817 chipset).
+iotcam.py - Linux client for A9 / X5 mini Wi-Fi cameras (TXW817 chipset).
 
-Protocol obtained from reverse engineering BLC-IOT 1.5.0 and PCAP captures:
-  1. HTTP API (ipc.blc-iot.com/api) with Bearer token (guest account)
-  2. Custom STUN (stunaddr.blc-iot.com:13478) to discover our public IP:port
+Supports multiple vendor/provider profiles that share the same protocol:
+  - blc  -> BLC-IOT app / ipc.blc-iot.com
+  - ziot -> Z-IoT Cam app / ipc.gps555.net
+
+Protocol obtained from reverse engineering BLC-IOT and Z-IoT Cam APKs and PCAP captures:
+  1. HTTP API with Bearer token (guest account)
+  2. Custom STUN (port 13478) to discover our public IP:port
   3. /v1/ipc/send-stun-addr registers our address and returns the camera address
   4. UDP P2P handshake: "App send hello" / "App send heart for stun"
   5. /v1/ipc/notify-live-event?eventType=1 tells the camera to push RTP to us
@@ -30,10 +34,40 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-API_BASE = "http://ipc.blc-iot.com/api"
-STUN_HOST = "stunaddr.blc-iot.com"
-STUN_PORT = 13478
-DEFAULT_CONFIG = os.path.expanduser("~/.config/a9cam/session.json")
+DEFAULT_CONFIG = os.path.expanduser("~/.config/iotcam/session.json")
+OLD_CONFIG = os.path.expanduser("~/.config/a9cam/session.json")
+
+PROVIDERS = {
+    "blc": {
+        "name": "BLC-IOT",
+        "api_base": "http://ipc.blc-iot.com/api",
+        "stun_host": "stunaddr.blc-iot.com",
+        "stun_port": 13478,
+        "ws_control": "ws://ws.blc-iot.com:7080/ws",
+        "ws_voice": "ws://ws.blc-iot.com:7090/ws",
+        "sig_server": "sigus.blc-iot.com:8882",
+        "headers": {
+            "appid": "blc",
+            "language": "en",
+            "user-agent": "Dart/3.10 (dart:io)",
+            "content-type": "application/json",
+        },
+    },
+    "ziot": {
+        "name": "Z-IoT Cam",
+        "api_base": "http://ipc.gps555.net/api",
+        "stun_host": "stunaddr.gps555.net",
+        "stun_port": 13478,
+        "ws_control": "ws://ws.gps555.net:7080/ws",
+        "ws_voice": "ws://ws.gps555.net:7090/ws",
+        "sig_server": "sig.gps555.net:8882",
+        "headers": {
+            "language": "en",
+            "user-agent": "Dart/3.10 (dart:io)",
+            "content-type": "application/json",
+        },
+    },
+}
 
 # ---------------------------------------------------------------------------
 # Standard JPEG Huffman tables (RFC 2435 / ITU T.81) used to rebuild JPEG
@@ -341,8 +375,13 @@ class Client:
     def __init__(self, args):
         self.args = args
         self.session = self._load_session()
+        self.provider = getattr(args, "provider", None) or self.session.get("provider") or "blc"
+        if self.provider not in PROVIDERS:
+            raise RuntimeError(f"unknown provider {self.provider!r}; choose one of: {', '.join(sorted(PROVIDERS))}")
+        self.prof = PROVIDERS[self.provider]
+        self.prov = self.session.setdefault("providers", {}).setdefault(self.provider, {})
         self.token = None
-        self.uid = args.uid or self.session.get("uid")
+        self.uid = args.uid or self.prov.get("uid")
         self.sock = None
         self.camera = None
         self.event_appid = secrets.token_hex(10)
@@ -361,15 +400,35 @@ class Client:
         self.stream_url = None
 
     # ---------------- session / API ----------------
-    def _load_session(self):
-        path = self.args.config or DEFAULT_CONFIG
-        try:
-            with open(path, "r") as f:
-                return json.load(f)
-        except Exception:
-            return {}
+    def _migrate_session(self, data):
+        if "providers" not in data:
+            # Migrate the old flat a9cam session (implicitly BLC-IOT) to the
+            # multi-provider format.
+            legacy = {k: data[k] for k in ("account", "token", "exp", "uid") if k in data}
+            data = {"provider": "blc", "providers": {"blc": legacy}}
+        data.setdefault("provider", "blc")
+        data.setdefault("providers", {})
+        return data
 
-    def _save_session(self, data):
+    def _load_session(self):
+        if self.args.config:
+            candidates = [self.args.config]
+        else:
+            candidates = [DEFAULT_CONFIG, OLD_CONFIG]
+        for path in candidates:
+            try:
+                with open(path, "r") as f:
+                    return self._migrate_session(json.load(f))
+            except FileNotFoundError:
+                continue
+            except Exception:
+                continue
+        return self._migrate_session({})
+
+    def _save_session(self, data=None):
+        data = self.session if data is None else data
+        data["provider"] = self.provider
+        data.setdefault("providers", {})[self.provider] = self.prov
         path = self.args.config or DEFAULT_CONFIG
         try:
             os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -391,15 +450,10 @@ class Client:
             return {}
 
     def _http_json(self, method, path, params=None, body=None, token=None, timeout=10, auth=True):
-        url = API_BASE + path
+        url = self.prof["api_base"] + path
         if params:
             url += "?" + urllib.parse.urlencode(params)
-        headers = {
-            "appid": "blc",
-            "language": "en",
-            "user-agent": "Dart/3.10 (dart:io)",
-            "content-type": "application/json",
-        }
+        headers = dict(self.prof["headers"])
         if auth and token:
             headers["authorization"] = "Bearer " + token
         data = None
@@ -439,7 +493,7 @@ class Client:
         if not tok:
             raise RuntimeError(f"guest login failed: {r}")
         self.token = tok
-        self.session.update(
+        self.prov.update(
             {
                 "account": account,
                 "token": tok,
@@ -457,7 +511,8 @@ class Client:
         return account
 
     def ensure_auth(self):
-        session_account = self.session.get("account")
+        prov = self.prov
+        session_account = prov.get("account")
         token = self.args.token
         if not token and self.args.token_file:
             with open(self.args.token_file) as f:
@@ -467,24 +522,27 @@ class Client:
             self.token = token
         elif self.args.account:
             self.login_with_account(self.args.account)
-        elif self.session.get("token"):
-            exp = self.session.get("exp") or self._jwt_payload(self.session["token"]).get("exp", 0)
+        elif prov.get("token"):
+            exp = prov.get("exp") or self._jwt_payload(prov["token"]).get("exp", 0)
             if exp and exp > time.time() + 60:
-                self.token = self.session["token"]
+                self.token = prov["token"]
             elif session_account:
                 self.login_with_account(session_account)
             else:
-                self.token = self.session["token"]
+                self.token = prov["token"]
         elif session_account:
             self.login_with_account(session_account)
         elif self.args.register_guest:
             self.register_guest()
         else:
-            self.log("No saved session: creating a new guest account (no cameras bound to it yet).")
+            self.log(
+                f"No saved session for provider {self.provider!r}: creating a new guest account "
+                "(no cameras bound to it yet)."
+            )
             self.register_guest()
 
-        if self.args.account and self.session.get("account") != self.args.account:
-            self.session.update(
+        if self.args.account and prov.get("account") != self.args.account:
+            prov.update(
                 {
                     "account": self.args.account,
                     "token": self.token,
@@ -521,7 +579,7 @@ class Client:
                 raise RuntimeError("choose one with --uid")
             else:
                 raise RuntimeError("no devices in this account; pass --uid or add the camera in the app")
-        self.session["uid"] = self.uid
+        self.prov["uid"] = self.uid
         self._save_session(self.session)
 
     # ---------------- networking ----------------
@@ -556,7 +614,7 @@ class Client:
             pkt = b"\x00\x01\x00\x00" + tx
             try:
                 sock.settimeout(2.0)
-                sock.sendto(pkt, (STUN_HOST, STUN_PORT))
+                sock.sendto(pkt, (self.prof["stun_host"], self.prof["stun_port"]))
                 end = time.time() + 2.5
                 while time.time() < end:
                     data, _addr = sock.recvfrom(2048)
@@ -589,8 +647,9 @@ class Client:
         self.ensure_auth()
         info = self.api("GET", f"/v1/ipc/{self.uid}").get("data") or {}
         self.log(
-            f"camera {self.uid}: model={info.get('deviceType')} fw={info.get('version')} "
-            f"online={info.get('onlineState')} wifi={info.get('wifiSsid')} relay={info.get('relay_ip')}"
+            f"[{self.prof['name']}] camera {self.uid}: model={info.get('deviceType')} "
+            f"fw={info.get('version')} online={info.get('onlineState')} "
+            f"wifi={info.get('wifiSsid')} relay={info.get('relay_ip')}"
         )
         # Initial camera address, used only to choose our local source IP.
         st = self.api("GET", f"/v1/ipc/stun-addr/{self.uid}").get("data") or {}
@@ -747,7 +806,7 @@ class Client:
         port = self.args.http_port
         host = self.args.http_host
         handler = make_http_handler(
-            self.broadcaster, self.uid, f"BLC-IOT / TXW817 - {self.cam_addr}:{self.cam_port}"
+            self.broadcaster, self.uid, f"{self.prof['name']} / TXW817 - {self.cam_addr}:{self.cam_port}"
         )
         try:
             self.httpd = http.server.ThreadingHTTPServer((host, port), handler)
@@ -905,7 +964,14 @@ class Client:
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Linux client for A9 / BLC-IOT cameras (TXW817 chipset)")
+    ap = argparse.ArgumentParser(
+        description="Linux client for A9 / X5 mini Wi-Fi cameras (TXW817 chipset; BLC-IOT / Z-IoT Cam)"
+    )
+    ap.add_argument(
+        "--provider",
+        choices=sorted(PROVIDERS),
+        help="vendor/provider profile: blc (BLC-IOT) or ziot (Z-IoT Cam); default: saved provider or blc",
+    )
     ap.add_argument("--uid", help="camera UID (e.g. 123456789012); defaults to the saved session")
     ap.add_argument("--account", help="guest account username (e.g. guest_...), logs in with empty password")
     ap.add_argument("--token", help="Bearer JWT token (alternative to --account)")
